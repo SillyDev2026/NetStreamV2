@@ -3162,3 +3162,101 @@ These releases are stacked on the unmerged v2.3.7 performance branch and preserv
 - Unreliable delivery is **not guaranteed**. The lane regression intentionally reports the observed unreliable count without asserting 100% delivery. Repeat with 2+ clients, mixed payload sizes and deliberate congestion; use MicroProfiler / network stats to compare real CPU time, GC pressure and packet counts with v2.3.7.
 
 **Validation limits:** Remote source re-reads and static invariants are not equivalent to compiling or executing Luau. The new tests have not been run in Roblox Studio here, and no throughput / latency improvement is being claimed without a controlled benchmark.
+
+
+## Handshake and lower app-added latency: v2.3.11 → v2.3.13
+
+Three stacked patches on v2.3.10 (the previous maintenance PR). The **BitFrame v1 data wire format and Compression codec 230 remain unchanged**. Both client and server should run the same NetStream version for handshake capability checks.
+
+| NetStream | Improvement |
+|---|---|
+| **2.3.11** | Adds a separate `H` reliable control RemoteEvent and a versioned four-step session handshake: HELLO (client nonce) → WELCOME (echo nonce plus server nonce) → CONFIRM (both nonces) → READY. Validates codec/mode, retries dropped control messages, bounds attempts, rate-limits repeated HELLO messages, reports status and initial HELLO/WELCOME RTT. |
+| **2.3.12** | `Compression` module v2.3.5 uses a bounded, detached-output writer buffer pool. `CompressionSkipRealtime=true` prevents CPU-heavy *automatic* structural compression for routes with `Priority="Realtime"` unless that route sets `Compression=true`. This is a deliberate CPU-versus-bandwidth trade-off. |
+| **2.3.13** | `TransportFastFlushEnabled=true` coalesces same-resumption Critical/Realtime writes into one deferred per-target fast flush, instead of relying only on the 60 Hz heartbeat; later realtime updates advance their queue release deadline. Fast HELLO→CONFIRM exchanges are no longer falsely rejected by the repeated-HELLO throttle. Optional handshake readiness gating and wake-on-READY are available. |
+
+### Handshake API
+
+```luau
+local NetStream = require(game:GetService("ReplicatedStorage"):WaitForChild("Netstream"))
+NetStream.Configure({
+    HandshakeEnabled = true,
+    HandshakeRequireReady = false, -- default; preserve older peers
+    HandshakeRetrySeconds = 1,
+    HandshakeMaxAttempts = 5,
+    TransportFastFlushEnabled = true,
+    CompressionSkipRealtime = true,
+})
+NetStream.Start()
+
+-- Client: readiness and initial control-exchange RTT, not physical network ping.
+local clientStatus = NetStream.GetHandshakeStatus()
+print(clientStatus.State, clientStatus.Ready, clientStatus.RoundTripMs)
+-- Client: optionally restart HELLO with a new nonce after unavailable/timeout:
+-- NetStream.RetryHandshake()
+
+-- Server: NetStream.GetHandshakeStatus(player)
+-- Both:   NetStream.IsHandshakeReady(player) (client can omit player)
+```
+
+**Strict handshake mode:** set `HandshakeRequireReady=true` on **both** client and server *before* calling `Start` or creating a route. Server-side incoming gameplay data is rejected until that player's handshake is READY, and outbound queues remain pending. On the client, packets from the server may be accepted during HELLO/CONFIRM because Roblox does not guarantee ordering between the handshake control RemoteEvent and gameplay RemoteEvents; client-originated gameplay traffic remains queued until READY. Queued packets are awakened on READY. For broadcast traffic, strict mode holds a broadcast while any currently connected player is not READY. A mixed-version game with strict mode can therefore stall until incompatible/legacy players leave. This option is **disabled by default** for backwards compatibility and is not a replacement for server-side authorization, input validation, or anti-cheat.
+
+**Retry behavior:** each HELLO/CONFIRM phase has up to `HandshakeMaxAttempts` attempts with `HandshakeRetrySeconds` between attempts. Client states include `idle`, `hello`, `confirm`, `ready`, `timeout`, `incompatible` and `unavailable`. Both sides need the new `H` RemoteEvent to see READY. When older peers lack `H`, ordinary R/U messages still work in default non-strict mode.
+
+**Ping reality:** this does not alter Roblox server region, physical transit time, or the engine's transport. A control exchange adds startup messages; deferred flushes can reduce application-side *queueing* for Critical/Realtime priorities but may use more packets per second. Use `Priority="Realtime"` with unreliable traffic only when loss and reordering are acceptable.
+
+### Regression tests
+
+- `tests/HandshakeRegression.server.lua` and `tests/HandshakeRegression.client.lua`: in a dedicated Studio Play test, test a pre-ready queued message under strict mode, verify 4-step readiness and the client RTT sample.
+- `tests/CompressionPoolRegression.server.lua`: 120 independent compressed outputs are retained while pool buffers are reused, then decoded to prove output ownership and field integrity.
+- Earlier `MaintenanceRegression`, `BundledCompressionRegression`, `BatchLaneRegression`, and `BitFramePerfProbe` scripts now assert NetStream 2.3.13 / Compression 2.3.5.
+
+Run each standalone server/client test pair in its own Studio Play session; configure the same handshake flags on client and server. Test malformed H buffers, duplicate HELLO/CONFIRM/READY, mismatched BitFrame modes, simulated 0–500ms latency, multi-player churn, unreliable loss, aggressive real-time sends, 1000+ events per frame, GC, and byte allocations before deploying. The source checks do not replace Studio execution or benchmarks.
+
+**Performance claims:** all speed benefits are hypotheses until replicated Roblox MicroProfiler, byte, packet, and data-ping measurements are available. Initial handshake `RoundTripMs` includes engine scheduling and must not be labeled as raw physical ping. Compression writer pooling trades retained memory for potentially fewer allocations.
+
+
+## Handshake reliability + maximum CPU/memory focus: v2.3.14 → v2.3.16
+
+Three sequential patches stacked on the unmerged **v2.3.13** handshake/latency branch. These releases deliberately preserve **BitFrame wire version 1**, **Compression codec 230**, route IDs and the existing Event/State/RPC APIs.
+
+| Release | Changes | Trade-off |
+|---|---|---|
+| **2.3.14 — Handshake correctness** | Validates HELLO/CONFIRM shape and capabilities *before* allocating peer session state; retains a bounded history of eight prior client nonces per peer; rejects replay of a superseded nonce; responds idempotently to duplicate messages without changing an established READY session; makes confirm retries less aggressive; discovers a late-created `H` control RemoteEvent automatically during the configured wait interval. | Replay detection is **session-level stale nonce protection**, not cryptographic authentication or authorization. It retains at most eight old nonces per active peer. |
+| **2.3.15 — Fewer hot-path allocations** | Uses a bounded BitFrame reader pool instead of allocating a new reader and separately acquiring a legacy reader on every BitFrame packet. Reader state and string dictionaries are cleared when released, including on decoding failure; pooled writers clear per-packet string dictionaries before retention. Adds reader allocation/pool counters and `MaxBitFrameReaderPoolSize`. | Reduces potential garbage collection and retained string references, but has a bounded reusable-reader memory footprint. |
+| **2.3.16 — Compression CPU control** | Measures the `Compression.Compress` call in each of the three existing compression paths. For automatically compressed routes, maintains an EMA of observed encode time and temporarily bypasses compression if cost exceeds a configurable threshold; periodically retries compression to learn whether cost has fallen. Explicit per-route `Compression=true` always overrides automatic CPU suppression. | Skipping compression sends more native bytes and can increase network usage; lower encoding CPU is not proof of lower geographic/network RTT. |
+
+### CPU-focused configuration
+
+```luau
+local NetStream = require(game:GetService("ReplicatedStorage"):WaitForChild("Netstream"))
+NetStream.Configure({
+    HandshakeEnabled = true,
+    HandshakeRequireReady = false, -- keep non-strict when supporting older clients
+    HandshakeRetrySeconds = 1,
+    HandshakeMaxAttempts = 5,
+    MaxBitFrameReaderPoolSize = 32, -- 0 disables BitFrame reader reuse
+    CompressionSkipRealtime = true,
+    CompressionCpuBudgetEnabled = true,
+    CompressionMaxEstimatedSeconds = 0.002, -- observed encode-call EMA threshold, 2ms
+    CompressionCpuProbeEvery = 32, -- recheck 1 out of 32 skipped candidates
+    TransportFastFlushEnabled = true,
+})
+NetStream.Start()
+
+local snapshot = NetStream.GetStats()
+print(snapshot.BitFrameReadersCreated, snapshot.BitFrameReaderPoolHits, snapshot.BitFrameReaderPoolSize)
+local compression = NetStream.GetCompressionStats()
+print(compression.CpuBudgetSkips, compression.CpuSamples, compression.CpuSampleSeconds)
+```
+
+The compression threshold is **per candidate compression call**, not a hard aggregate CPU budget or maximum per-frame execution time. Only automatically compressed routes participate; no additional compression mode or over-the-wire framing was introduced. The compression EMA is local to a route. An explicit `Compression=true` is intended for data that should still attempt compression even on slower machines.
+
+### Regression tests
+
+- `tests/HandshakeReplayRegression.server.lua` and `tests/HandshakeReplayRegression.client.lua`: start with READY, send two successive test HELLO nonces, replay the superseded one, restart the client handshake and verify READY recovery plus a server replay-rejection counter. Run **only in a dedicated Studio Play Test**, not production.
+- `tests/CpuMemoryRegression.server.lua` and `tests/CpuMemoryRegression.client.lua`: send 120 structured auto-compressible messages in several batches; assert decode integrity, nonzero BitFrame reader pooling, and compression CPU sampling. Logs compression suppression counters but does not require the scheduler to suppress any messages on fast hardware.
+- Prior `BitFramePerfProbe`, `MaintenanceRegression`, `HandshakeRegression`, `CompressionPoolRegression` and `BatchLaneRegression` scripts have their NetStream assertions updated to v2.3.16. Bundled Compression remains **v2.3.5 / codec 230**.
+
+**Validation status**: Remote GitHub source checks can establish the presence of features and preserve version/codec invariants, but they cannot substitute for a Luau typecheck, a Play Test, and measured CPU, memory, latency, packet and roundtrip benchmarks. These tests are written but **not executed in Roblox Studio**. Avoid claiming higher measured FPS or lower ping before running them.
+
+**Deployment dependency**: this branch is based on the unmerged v2.3.13 PR. Merge the earlier stacked pull requests and complete their test suites before deploying v2.3.16.
