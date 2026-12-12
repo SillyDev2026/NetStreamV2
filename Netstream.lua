@@ -50,12 +50,7 @@ end
 
 function Internal.adaptiveUIntBitLength(value)
 	Internal.validateAdaptiveUInt(value)
-	local count = 8
-	while value >= 128 do
-		value = math.floor(value / 128)
-		count += 8
-	end
-	return count
+	return Internal.varUIntByteLength(value) * 8
 end
 
 function Internal.writeAdaptiveUIntBitsUnchecked(target, bitPosition, value)
@@ -831,12 +826,14 @@ function Internal.recordCompressionPacketBits(packet, inputBytes, outputBytes)
 end
 
 function Internal.varUIntByteLength(value)
-	local bytes = 1
-	while value >= 128 do
-		value = math.floor(value / 128)
-		bytes += 1
-	end
-	return bytes
+	if value < 128 then return 1 end
+	if value < 16384 then return 2 end
+	if value < 2097152 then return 3 end
+	if value < 268435456 then return 4 end
+	if value < 34359738368 then return 5 end
+	if value < 4398046511104 then return 6 end
+	if value < 562949953421312 then return 7 end
+	return 8
 end
 
 
@@ -1563,9 +1560,16 @@ function Reader:varUInt()
 	local source = self.buffer
 	local position = self.position
 	local limit = self.length
-	local result = 0
-	local multiplier = 1
-	for byteIndex = 1, 8 do
+	if position >= limit then error("NetStream decode overflow", 0) end
+	local first = buffer.readu8(source, position)
+	position += 1
+	if first < 128 then
+		self.position = position
+		return first
+	end
+	local result = first - 128
+	local multiplier = 128
+	for byteIndex = 2, 8 do
 		if position >= limit then
 			error("NetStream decode overflow", 0)
 		end
@@ -1684,12 +1688,24 @@ function Internal.BitFrameWriter:i16(value) self:bits(if value < 0 then value + 
 function Internal.BitFrameWriter:u32(value) self:bits(value, 32) end
 function Internal.BitFrameWriter:i32(value) self:bits(if value < 0 then value + 4294967296 else value, 32) end
 function Internal.BitFrameWriter:f32(value)
-	buffer.writef32(Internal.BitFrameScratch, 0, value)
-	self:bits(buffer.readu32(Internal.BitFrameScratch, 0), 32)
+	local position = self.bitPosition
+	if position % 8 == 0 then
+		self:ensureBits(32)
+		buffer.writef32(self.buffer, position / 8, value)
+		self.bitPosition = position + 32
+	else
+		buffer.writef32(Internal.BitFrameScratch, 0, value)
+		self:bits(buffer.readu32(Internal.BitFrameScratch, 0), 32)
+	end
 end
 function Internal.BitFrameWriter:f64(value)
 	local bitPosition = self.bitPosition
 	self:ensureBits(64)
+	if bitPosition % 8 == 0 then
+		buffer.writef64(self.buffer, bitPosition / 8, value)
+		self.bitPosition = bitPosition + 64
+		return
+	end
 	buffer.writef64(Internal.BitFrameScratch, 0, value)
 	local target = self.buffer
 	buffer.writebits(target, bitPosition, 32, buffer.readu32(Internal.BitFrameScratch, 0))
@@ -1845,8 +1861,16 @@ function Internal.BitFrameReader:i32()
 	return if value >= 2147483648 then value - 4294967296 else value
 end
 function Internal.BitFrameReader:f32()
-	buffer.writeu32(Internal.BitFrameScratch, 0, self:bits(32))
-	local value = buffer.readf32(Internal.BitFrameScratch, 0)
+	local position = self.bitPosition
+	local value
+	if position % 8 == 0 then
+		self:needBits(32)
+		value = buffer.readf32(self.buffer, position / 8)
+		self.bitPosition = position + 32
+	else
+		buffer.writeu32(Internal.BitFrameScratch, 0, self:bits(32))
+		value = buffer.readf32(Internal.BitFrameScratch, 0)
+	end
 	if not math.isfinite(value) then error("NetStream BitFrame rejected non-finite F32", 0) end
 	return value
 end
@@ -1854,9 +1878,14 @@ function Internal.BitFrameReader:f64()
 	local bitPosition = self.bitPosition
 	self:needBits(64)
 	local source = self.buffer
-	buffer.writeu32(Internal.BitFrameScratch, 0, buffer.readbits(source, bitPosition, 32))
-	buffer.writeu32(Internal.BitFrameScratch, 4, buffer.readbits(source, bitPosition + 32, 32))
-	local value = buffer.readf64(Internal.BitFrameScratch, 0)
+	local value
+	if bitPosition % 8 == 0 then
+		value = buffer.readf64(source, bitPosition / 8)
+	else
+		buffer.writeu32(Internal.BitFrameScratch, 0, buffer.readbits(source, bitPosition, 32))
+		buffer.writeu32(Internal.BitFrameScratch, 4, buffer.readbits(source, bitPosition + 32, 32))
+		value = buffer.readf64(Internal.BitFrameScratch, 0)
+	end
 	if not math.isfinite(value) then error("NetStream BitFrame rejected non-finite F64", 0) end
 	self.bitPosition = bitPosition + 64
 	return value
@@ -9996,7 +10025,12 @@ local function tryEncodeTinyCodec(args)
 			return nil
 		end
 	end
-	if Config.CompressionEnabled and Internal.shouldAttemptCompression(args) then return nil end
+	-- Eligibility is already proven: no tables or repeated strings survived.
+	-- Preserve eligibility telemetry without scanning the same arguments again.
+	if Config.CompressionEnabled and count > 1 then
+		Stats.CompressionEligibilityShortScans += 1
+		Stats.CompressionEligibilityShortSkips += 1
+	end
 	local output = buffer.create(bytes)
 	buffer.writeu8(output, 0, 0)
 	buffer.writeu8(output, 1, count)

@@ -31,6 +31,10 @@ NetStream.__test = {
     receivePacket = receive,
     drainDispatch = runDispatch,
     makeRawWriter = function(capacity, maxBytes) return Writer.new(capacity, maxBytes) end,
+    makeRawReader = function(data) return Reader.new(data) end,
+    makeBitWriter = function(capacity) return Internal.BitFrameWriter.new(capacity) end,
+    makeBitReader = function(data) return Internal.BitFrameReader.new(data) end,
+    varUIntByteLength = Internal.varUIntByteLength,
     baselineCodecEncode = function(...)
         local args = table.pack(...)
         validateArgs(args)

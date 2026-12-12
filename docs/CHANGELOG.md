@@ -17,6 +17,14 @@ For installation and supported APIs, see the [project README](../README.md). For
 
 For the current source line, the module still identifies as `v4.3.1`. The replica implementation is a **v4.4 preview**, not an announced v4.4.0 release. These labels should not be interpreted as independent security or performance certifications.
 
+## Unreleased — Codec hot-path optimization candidate
+
+- Skip redundant compression-eligibility scans for already classified tiny primitive tuples; preserve eligibility telemetry.
+- Use exact power-of-two varuint length thresholds and a direct single-byte native reader path.
+- Use direct aligned F32/F64 buffer operations, retaining the unaligned bit path and finite-value checks.
+- Add independent varuint boundary and float byte-parity regressions at every bit offset. No wire-format or public API change intended.
+- Performance improvement is a hypothesis pending matched Luau benchmarks and Studio validation.
+
 ## Unreleased — Core dispatch lifecycle fixes
 
 - Recheck session and peer lifecycle after each server policy predicate, preventing later authorization or gameplay callbacks after shutdown or player removal.
