@@ -18,6 +18,7 @@ function SecureUI.Create(net, name, options, context)
     })
     local ui = {}
     local destroyed = false
+    local bindings = {}
     local function alive() assert(not destroyed and not net.IsDestroyed(), "SecureUI destroyed") end
     local function connected(player) return player ~= nil and player.Parent == players end
 
@@ -117,9 +118,31 @@ function SecureUI.Create(net, name, options, context)
             if screen then gui.Enabled = open else gui.Visible = open end
             if open then render(state, revision) end
         end
-        local connection = replica:OnChanged(apply)
-        apply(replica:Get(), 0)
-        return connection
+        local changedConnection = nil
+        local destroyingConnection = nil
+        local binding = {Connected = true}
+        function binding:Disconnect()
+            if not self.Connected then return end
+            self.Connected = false
+            bindings[self] = nil
+            if changedConnection then changedConnection:Disconnect() end
+            if destroyingConnection then destroyingConnection:Disconnect() end
+        end
+        bindings[binding] = true
+        local ok, err = pcall(function()
+            changedConnection = replica:OnChanged(function(state, revision)
+                if binding.Connected then apply(state, revision) end
+            end)
+            destroyingConnection = gui.Destroying and gui.Destroying:Connect(function()
+                binding:Disconnect()
+            end) or nil
+            apply(replica:Get(), 0)
+        end)
+        if not ok then
+            binding:Disconnect()
+            error(err, 0)
+        end
+        return binding
     end
     function ui:RequestResync()
         alive()
@@ -135,6 +158,7 @@ function SecureUI.Create(net, name, options, context)
     function ui:Destroy()
         if destroyed then return end
         destroyed = true
+        for binding in pairs(bindings) do binding:Disconnect() end
         replica:Destroy()
     end
     return table.freeze(ui)
