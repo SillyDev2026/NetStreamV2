@@ -73,12 +73,14 @@ local function integerOption(value: any, fallback: number, minimum: number, name
 end
 
 local function varUIntBytes(value: number): number
-	local count = 1
-	while value >= 128 do
-		value = math.floor(value / 128)
-		count += 1
-	end
-	return count
+	if value < 128 then return 1 end
+	if value < 16384 then return 2 end
+	if value < 2097152 then return 3 end
+	if value < 268435456 then return 4 end
+	if value < 34359738368 then return 5 end
+	if value < 4398046511104 then return 6 end
+	if value < 562949953421312 then return 7 end
+	return 8
 end
 
 local function isInteger(value: number): boolean

@@ -80,3 +80,65 @@ for _, args in fixture do
 end
 assert(net.GetStats().CodecTinyFastEncodes > 2500, "No canonical tiny outputs produced")
 print("PASS PACKER: empty args, nil, signs, bools, duplicate strings and threshold fallbacks")
+
+-- Independent byte-level oracle for all integer width boundaries and float offsets.
+local boundaries = {0, 1, 127, 128, 16383, 16384, 2097151, 2097152, 268435455, 268435456, 34359738367, 34359738368, 4398046511103, 4398046511104, 562949953421311, 562949953421312, 9007199254740991}
+for _, value in boundaries do
+    local bytes = {}
+    local remaining = value
+    repeat
+        local digit = remaining % 128
+        remaining = math.floor(remaining / 128)
+        bytes[#bytes + 1] = string.char(digit + (if remaining > 0 then 128 else 0))
+    until remaining == 0
+    local expected = table.concat(bytes)
+    assert(hooks.varUIntByteLength(value) == #expected)
+    local raw = hooks.makeRawWriter(16, 16)
+    raw:varUInt(value)
+    assert(buffer.tostring(raw:finish()) == expected)
+    assert(hooks.makeRawReader(buffer.fromstring(expected)):varUInt() == value)
+    for offset = 0, 7 do
+        local bit = hooks.makeBitWriter(16)
+        if offset > 0 then bit:bits(0, offset) end
+        bit:adaptiveUInt(value)
+        local packet = bit:finish()
+        for i = 1, #expected do
+            assert(buffer.readbits(packet, offset + (i - 1) * 8, 8) == string.byte(expected, i))
+        end
+        local reader = hooks.makeBitReader(packet)
+        if offset > 0 then reader:bits(offset) end
+        assert(reader:adaptiveUInt() == value)
+    end
+end
+for _, invalid in {string.char(128), string.char(128, 0), string.rep(string.char(255), 7) .. string.char(16), string.rep(string.char(128), 8)} do
+    assert(not pcall(function() hooks.makeRawReader(buffer.fromstring(invalid)):varUInt() end))
+end
+local floats = {0, -0.0, 1.5, -123.125, 1 / 3, 1e-30, 1e30}
+for offset = 0, 7 do
+    for _, value in floats do
+        local scratch = buffer.create(12)
+        buffer.writef32(scratch, 0, value)
+        buffer.writef64(scratch, 4, value)
+        local bit = hooks.makeBitWriter(16)
+        if offset > 0 then bit:bits(0, offset) end
+        bit:f32(value)
+        bit:f64(value)
+        local packet = bit:finish()
+        for i = 0, 11 do assert(buffer.readbits(packet, offset + i * 8, 8) == buffer.readu8(scratch, i)) end
+        local reader = hooks.makeBitReader(packet)
+        if offset > 0 then reader:bits(offset) end
+        local f32, f64 = reader:f32(), reader:f64()
+        assert(f32 == buffer.readf32(scratch, 0) and f64 == value)
+        if value == 0 then assert(1 / f32 == 1 / buffer.readf32(scratch, 0) and 1 / f64 == 1 / value) end
+    end
+end
+for _, value in {math.huge, -math.huge, 0 / 0} do
+    local raw = buffer.create(8)
+    buffer.writef64(raw, 0, value)
+    assert(not pcall(function() hooks.makeBitReader(raw):f64() end))
+    buffer.writef32(raw, 0, value)
+    assert(not pcall(function() hooks.makeBitReader(raw):f32() end))
+end
+assert(not pcall(function() hooks.makeBitReader(buffer.create(3)):f32() end))
+assert(not pcall(function() hooks.makeBitReader(buffer.create(7)):f64() end))
+print("PASS HOTPATH: varuint width boundaries, malformed input, float byte parity at every bit offset and nonfinite/truncated input")
